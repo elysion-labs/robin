@@ -3,7 +3,9 @@
 //! + `robin-discovery` (mDNS + UDP beacon) + `robin-ui` (Liquid Glass Rune UI)
 //! with bidirectional `AppSpec::poll` state sync and config persistence.
 
-use robin_capture_win::{CaptureConfig, start_system_loopback};
+mod platform_win;
+
+use robin_capture_win::{CaptureConfig, CaptureEvent, start_system_loopback};
 use robin_discovery::HostAdvertiser;
 use robin_protocol::{DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_UDP_PORT};
 use robin_state::{RobinConfig, StateStore};
@@ -15,9 +17,14 @@ use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 use tracing::info;
 
+enum DesktopEvent {
+    Server(ServerEvent),
+    Capture(CaptureEvent),
+}
+
 struct DesktopBridge {
     action_tx: mpsc::UnboundedSender<RobinUiAction>,
-    event_rx: Mutex<std::sync::mpsc::Receiver<ServerEvent>>,
+    event_rx: Mutex<std::sync::mpsc::Receiver<DesktopEvent>>,
 }
 
 static INITIAL_CONFIG: OnceLock<RobinConfig> = OnceLock::new();
@@ -34,6 +41,7 @@ fn initial_ui_state() -> RobinUiState {
         muted: cfg.muted,
         auto_reconnect: cfg.auto_reconnect,
         auto_resume: cfg.auto_resume_on_restart,
+        launch_on_startup: cfg.launch_on_startup,
         ..Default::default()
     }
 }
@@ -55,11 +63,17 @@ fn poll_backend(state: &mut RobinUiState, _dt: f64, _tx: &mut Tx) -> bool {
         while let Ok(ev) = rx.try_recv() {
             dirty = true;
             match ev {
-                ServerEvent::ClientConnected {
+                DesktopEvent::Capture(CaptureEvent::DeviceActive { name }) => {
+                    state.active_output_device = name;
+                }
+                DesktopEvent::Capture(CaptureEvent::DeviceReacquiring { .. }) => {
+                    state.active_output_device = "Switching audio output…".into();
+                }
+                DesktopEvent::Server(ServerEvent::ClientConnected {
                     device_id,
                     device_name,
                     peer_addr,
-                } => {
+                }) => {
                     state.status = StreamStatus::Streaming;
                     if let Some(existing) = state.devices.iter_mut().find(|d| d.device_id == device_id) {
                         existing.connected = true;
@@ -73,7 +87,7 @@ fn poll_backend(state: &mut RobinUiState, _dt: f64, _tx: &mut Tx) -> bool {
                         });
                     }
                 }
-                ServerEvent::ClientDisconnected { device_id } => {
+                DesktopEvent::Server(ServerEvent::ClientDisconnected { device_id }) => {
                     for dev in &mut state.devices {
                         if dev.device_id == device_id {
                             dev.connected = false;
@@ -83,10 +97,10 @@ fn poll_backend(state: &mut RobinUiState, _dt: f64, _tx: &mut Tx) -> bool {
                         state.status = StreamStatus::Discovering;
                     }
                 }
-                ServerEvent::AudioLevel { rms, .. } => {
+                DesktopEvent::Server(ServerEvent::AudioLevel { rms, .. }) => {
                     state.set_audio_level(rms);
                 }
-                ServerEvent::CodecChanged(codec) => {
+                DesktopEvent::Server(ServerEvent::CodecChanged(codec)) => {
                     state.codec = codec;
                 }
             }
@@ -110,7 +124,7 @@ fn main() {
     );
 
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<RobinUiAction>();
-    let (ui_ev_tx, ui_ev_rx) = std::sync::mpsc::channel::<ServerEvent>();
+    let (ui_ev_tx, ui_ev_rx) = std::sync::mpsc::channel::<DesktopEvent>();
     let _ = BRIDGE.set(DesktopBridge {
         action_tx,
         event_rx: Mutex::new(ui_ev_rx),
@@ -127,7 +141,8 @@ fn main() {
                 .expect("failed to build Tokio runtime");
             rt.block_on(async move {
                 let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>(64);
-                let _capture = start_system_loopback(CaptureConfig::default(), audio_tx)
+                let (cap_ev_tx, mut cap_ev_rx) = mpsc::unbounded_channel::<CaptureEvent>();
+                let _capture = start_system_loopback(CaptureConfig::default(), audio_tx, Some(cap_ev_tx))
                     .expect("failed to start WASAPI loopback");
 
                 let mut server = RobinServer::start(
@@ -159,10 +174,16 @@ fn main() {
                     server.udp_port()
                 );
 
-                // Forward server events to UI thread.
+                // Forward server + capture events to UI thread.
+                let ui_ev_tx_cap = ui_ev_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = cap_ev_rx.recv().await {
+                        let _ = ui_ev_tx_cap.send(DesktopEvent::Capture(ev));
+                    }
+                });
                 tokio::spawn(async move {
                     while let Some(ev) = srv_events.recv().await {
-                        let _ = ui_ev_tx.send(ev);
+                        let _ = ui_ev_tx.send(DesktopEvent::Server(ev));
                     }
                 });
 
@@ -195,6 +216,11 @@ fn main() {
                             bg_cfg.auto_resume_on_restart = v;
                             let _ = store.save(&bg_cfg);
                         }
+                        RobinUiAction::ToggleLaunchOnStartup(v) => {
+                            bg_cfg.launch_on_startup = v;
+                            platform_win::set_launch_on_startup(v);
+                            let _ = store.save(&bg_cfg);
+                        }
                         RobinUiAction::SelectDevice(_) => {}
                     }
                 }
@@ -217,6 +243,6 @@ fn main() {
                 connected: true,
             });
         })],
-        ..AppSpec::new("Robin", (420.0, 740.0), initial_ui_state, robin_view)
+        ..AppSpec::new("Robin", (420.0, 780.0), initial_ui_state, robin_view)
     });
 }
