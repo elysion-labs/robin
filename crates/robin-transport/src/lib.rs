@@ -56,10 +56,31 @@ pub struct LinkTelemetry {
     pub buffer_fill_ms: f32,
 }
 
+/// Live events emitted by `RobinServer` for the Desktop UI.
+#[derive(Debug, Clone)]
+pub enum ServerEvent {
+    ClientConnected {
+        device_id: Uuid,
+        device_name: String,
+        peer_addr: SocketAddr,
+    },
+    ClientDisconnected {
+        device_id: Uuid,
+    },
+    AudioLevel {
+        rms: f32,
+        peak: f32,
+    },
+    CodecChanged(CodecConfig),
+}
+
 /// Active PC-side streaming server.
 pub struct RobinServer {
     control_addr: SocketAddr,
     udp_port: u16,
+    muted: Arc<AtomicBool>,
+    streaming_enabled: Arc<AtomicBool>,
+    events_rx: Option<mpsc::UnboundedReceiver<ServerEvent>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -70,6 +91,18 @@ impl RobinServer {
 
     pub fn udp_port(&self) -> u16 {
         self.udp_port
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_streaming_enabled(&self, enabled: bool) {
+        self.streaming_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn take_events(&mut self) -> Option<mpsc::UnboundedReceiver<ServerEvent>> {
+        self.events_rx.take()
     }
 
     /// Start the Robin PC server. `audio_rx` supplies interleaved 48kHz stereo f32 PCM frames.
@@ -89,6 +122,9 @@ impl RobinServer {
         let udp_port = udp.local_addr()?.port();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let muted = Arc::new(AtomicBool::new(false));
+        let streaming_enabled = Arc::new(AtomicBool::new(true));
 
         #[derive(Clone)]
         struct ActiveTarget {
@@ -103,6 +139,9 @@ impl RobinServer {
         // Audio encoding + UDP transmit loop.
         let tx_target = active_target.clone();
         let tx_udp = udp.clone();
+        let tx_muted = muted.clone();
+        let tx_enabled = streaming_enabled.clone();
+        let tx_events = events_tx.clone();
         let mut tx_stop = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut encoder: Option<AudioEncoder> = None;
@@ -110,12 +149,26 @@ impl RobinServer {
             let mut seq: u32 = 0;
             let mut timestamp: u32 = 0;
             let mut sample_accum: Vec<f32> = Vec::with_capacity(4096);
+            let mut meter_counter: u32 = 0;
 
             loop {
                 tokio::select! {
                     _ = tx_stop.changed() => break,
                     maybe_samples = audio_rx.recv() => {
-                        let Some(samples) = maybe_samples else { break; };
+                        let Some(mut samples) = maybe_samples else { break; };
+                        if tx_muted.load(Ordering::Relaxed) {
+                            samples.fill(0.0);
+                        }
+                        meter_counter = meter_counter.wrapping_add(1);
+                        if meter_counter % 4 == 0 {
+                            let (rms, peak) = robin_audio::compute_levels(&samples);
+                            let _ = tx_events.send(ServerEvent::AudioLevel { rms, peak });
+                        }
+
+                        if !tx_enabled.load(Ordering::Relaxed) {
+                            sample_accum.clear();
+                            continue;
+                        }
                         let target = { tx_target.lock().await.clone() };
                         let Some(target) = target else {
                             sample_accum.clear();
@@ -180,6 +233,7 @@ impl RobinServer {
 
         // TCP control accept loop.
         let mut accept_stop = shutdown_rx.clone();
+        let accept_events = events_tx;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -190,9 +244,11 @@ impl RobinServer {
                         let target_ref = active_target.clone();
                         let session_id = session_counter.fetch_add(1, Ordering::Relaxed);
                         let srv_name = server_name.clone();
+                        let ev_tx = accept_events.clone();
 
                         tokio::spawn(async move {
                             let Ok(ControlMessage::Hello {
+                                device_id,
                                 device_name,
                                 client_udp_port,
                                 ..
@@ -201,6 +257,12 @@ impl RobinServer {
                             };
 
                             info!("Robin client '{device_name}' connected from {peer_addr}");
+                            let _ = ev_tx.send(ServerEvent::ClientConnected {
+                                device_id,
+                                device_name: device_name.clone(),
+                                peer_addr,
+                            });
+
                             let ack = ControlMessage::HelloAck {
                                 server_device_id,
                                 server_name: srv_name,
@@ -208,6 +270,7 @@ impl RobinServer {
                                 server_udp_port: udp_port,
                             };
                             if write_control_frame(&mut stream, &ack).await.is_err() {
+                                let _ = ev_tx.send(ServerEvent::ClientDisconnected { device_id });
                                 return;
                             }
 
@@ -222,6 +285,7 @@ impl RobinServer {
                                                 session_id,
                                                 spec,
                                             });
+                                            let _ = ev_tx.send(ServerEvent::CodecChanged(spec.codec));
                                         }
                                     }
                                     Ok(ControlMessage::SwitchCodec { session_id: sid, codec }) => {
@@ -230,6 +294,7 @@ impl RobinServer {
                                             if t.session_id == sid {
                                                 t.spec.codec = codec;
                                                 info!("hot-switched codec to {codec:?}");
+                                                let _ = ev_tx.send(ServerEvent::CodecChanged(codec));
                                             }
                                         }
                                     }
@@ -258,6 +323,7 @@ impl RobinServer {
                             if guard.as_ref().map(|t| t.session_id) == Some(session_id) {
                                 *guard = None;
                             }
+                            let _ = ev_tx.send(ServerEvent::ClientDisconnected { device_id });
                             debug!("client '{device_name}' disconnected");
                         });
                     }
@@ -268,6 +334,9 @@ impl RobinServer {
         Ok(Self {
             control_addr,
             udp_port,
+            muted,
+            streaming_enabled,
+            events_rx: Some(events_rx),
             shutdown_tx,
         })
     }

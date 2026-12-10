@@ -1,20 +1,27 @@
 //! Robin Windows Desktop sender application.
 //! Wires `robin-capture-win` (WASAPI Loopback) -> `robin-transport` (TCP + custom UDP)
-//! + `robin-discovery` (mDNS + UDP beacon) + `robin-ui` (Liquid Glass Rune UI).
+//! + `robin-discovery` (mDNS + UDP beacon) + `robin-ui` (Liquid Glass Rune UI)
+//! with bidirectional `AppSpec::poll` state sync and config persistence.
 
 use robin_capture_win::{CaptureConfig, start_system_loopback};
 use robin_discovery::HostAdvertiser;
 use robin_protocol::{DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_UDP_PORT};
 use robin_state::{RobinConfig, StateStore};
-use robin_transport::RobinServer;
-use robin_ui::{RobinUiState, StreamStatus, UiPlatform, robin_view};
-use rune::AppSpec;
+use robin_transport::{RobinServer, ServerEvent};
+use robin_ui::{DeviceItem, RobinUiAction, RobinUiState, StreamStatus, UiPlatform, robin_view};
+use rune::{AppSpec, Tx};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 use tracing::info;
 
+struct DesktopBridge {
+    action_tx: mpsc::UnboundedSender<RobinUiAction>,
+    event_rx: Mutex<std::sync::mpsc::Receiver<ServerEvent>>,
+}
+
 static INITIAL_CONFIG: OnceLock<RobinConfig> = OnceLock::new();
+static BRIDGE: OnceLock<DesktopBridge> = OnceLock::new();
 
 fn initial_ui_state() -> RobinUiState {
     let cfg = INITIAL_CONFIG.get().cloned().unwrap_or_default();
@@ -24,10 +31,69 @@ fn initial_ui_state() -> RobinUiState {
         status: StreamStatus::Discovering,
         codec: cfg.codec,
         buffer_profile: cfg.buffer_profile,
+        muted: cfg.muted,
         auto_reconnect: cfg.auto_reconnect,
         auto_resume: cfg.auto_resume_on_restart,
         ..Default::default()
     }
+}
+
+/// Rune per-frame poll hook: forwards UI actions to Tokio backend and applies live backend events.
+fn poll_backend(state: &mut RobinUiState, _dt: f64, _tx: &mut Tx) -> bool {
+    let Some(bridge) = BRIDGE.get() else {
+        return false;
+    };
+
+    let mut dirty = false;
+
+    for action in state.drain_actions() {
+        let _ = bridge.action_tx.send(action);
+        dirty = true;
+    }
+
+    if let Ok(rx) = bridge.event_rx.try_lock() {
+        while let Ok(ev) = rx.try_recv() {
+            dirty = true;
+            match ev {
+                ServerEvent::ClientConnected {
+                    device_id,
+                    device_name,
+                    peer_addr,
+                } => {
+                    state.status = StreamStatus::Streaming;
+                    if let Some(existing) = state.devices.iter_mut().find(|d| d.device_id == device_id) {
+                        existing.connected = true;
+                        existing.address = peer_addr.ip().to_string();
+                    } else {
+                        state.devices.push(DeviceItem {
+                            device_id,
+                            name: device_name,
+                            address: peer_addr.ip().to_string(),
+                            connected: true,
+                        });
+                    }
+                }
+                ServerEvent::ClientDisconnected { device_id } => {
+                    for dev in &mut state.devices {
+                        if dev.device_id == device_id {
+                            dev.connected = false;
+                        }
+                    }
+                    if !state.devices.iter().any(|d| d.connected) {
+                        state.status = StreamStatus::Discovering;
+                    }
+                }
+                ServerEvent::AudioLevel { rms, .. } => {
+                    state.set_audio_level(rms);
+                }
+                ServerEvent::CodecChanged(codec) => {
+                    state.codec = codec;
+                }
+            }
+        }
+    }
+
+    dirty
 }
 
 fn main() {
@@ -43,8 +109,15 @@ fn main() {
         cfg.device_name, cfg.device_id
     );
 
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<RobinUiAction>();
+    let (ui_ev_tx, ui_ev_rx) = std::sync::mpsc::channel::<ServerEvent>();
+    let _ = BRIDGE.set(DesktopBridge {
+        action_tx,
+        event_rx: Mutex::new(ui_ev_rx),
+    });
+
     // Background Tokio runtime owns WASAPI capture, mDNS/UDP discovery, and TCP/UDP streaming.
-    let bg_cfg = cfg.clone();
+    let mut bg_cfg = cfg.clone();
     std::thread::Builder::new()
         .name("robin-runtime".into())
         .spawn(move || {
@@ -57,7 +130,7 @@ fn main() {
                 let _capture = start_system_loopback(CaptureConfig::default(), audio_tx)
                     .expect("failed to start WASAPI loopback");
 
-                let server = RobinServer::start(
+                let mut server = RobinServer::start(
                     bg_cfg.device_id,
                     bg_cfg.device_name.clone(),
                     SocketAddr::from((Ipv4Addr::UNSPECIFIED, bg_cfg.control_port)),
@@ -67,9 +140,12 @@ fn main() {
                 .await
                 .expect("failed to start RobinServer");
 
+                server.set_muted(bg_cfg.muted);
+                let mut srv_events = server.take_events().expect("server events rx");
+
                 let _advertiser = HostAdvertiser::start(
                     bg_cfg.device_id,
-                    bg_cfg.device_name,
+                    bg_cfg.device_name.clone(),
                     server.control_addr().port(),
                     server.udp_port(),
                     DEFAULT_DISCOVERY_UDP_PORT,
@@ -82,18 +158,65 @@ fn main() {
                     server.control_addr(),
                     server.udp_port()
                 );
-                std::future::pending::<()>().await;
+
+                // Forward server events to UI thread.
+                tokio::spawn(async move {
+                    while let Some(ev) = srv_events.recv().await {
+                        let _ = ui_ev_tx.send(ev);
+                    }
+                });
+
+                // Process UI actions and persist config updates.
+                let mut streaming_on = true;
+                while let Some(action) = action_rx.recv().await {
+                    match action {
+                        RobinUiAction::ToggleStream => {
+                            streaming_on = !streaming_on;
+                            server.set_streaming_enabled(streaming_on);
+                        }
+                        RobinUiAction::ToggleMute(m) => {
+                            bg_cfg.muted = m;
+                            server.set_muted(m);
+                            let _ = store.save(&bg_cfg);
+                        }
+                        RobinUiAction::SwitchCodec(c) => {
+                            bg_cfg.codec = c;
+                            let _ = store.save(&bg_cfg);
+                        }
+                        RobinUiAction::SetBufferProfile(p) => {
+                            bg_cfg.buffer_profile = p;
+                            let _ = store.save(&bg_cfg);
+                        }
+                        RobinUiAction::ToggleAutoReconnect(v) => {
+                            bg_cfg.auto_reconnect = v;
+                            let _ = store.save(&bg_cfg);
+                        }
+                        RobinUiAction::ToggleAutoResume(v) => {
+                            bg_cfg.auto_resume_on_restart = v;
+                            let _ = store.save(&bg_cfg);
+                        }
+                        RobinUiAction::SelectDevice(_) => {}
+                    }
+                }
             });
         })
         .expect("failed to spawn Robin runtime thread");
 
     rune::run(AppSpec::<RobinUiState> {
+        poll: Some(poll_backend),
         scenes: &[("streaming", |s| {
             s.status = StreamStatus::Streaming;
             s.rtt_ms = 6.4;
             s.jitter_ms = 1.2;
-            s.audio_level = 0.68;
+            s.loss_percent = 0.02;
+            s.set_audio_level(0.76);
+            s.devices.push(DeviceItem {
+                device_id: uuid::Uuid::nil(),
+                name: "Pixel 9 Pro".into(),
+                address: "192.168.1.88".into(),
+                connected: true,
+            });
         })],
-        ..AppSpec::new("Robin", (420.0, 680.0), initial_ui_state, robin_view)
+        ..AppSpec::new("Robin", (420.0, 740.0), initial_ui_state, robin_view)
     });
 }
