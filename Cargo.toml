@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/robin-protocol",
+    "crates/robin-state",
+    "crates/robin-discovery",
+    "crates/robin-audio",
+    "crates/robin-transport",
+    "crates/robin-capture-win",
+    "crates/robin-ui",
+    "apps/desktop-win",
+    "apps/mobile-android/rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+robin-protocol = { path = "crates/robin-protocol" }
+robin-state = { path = "crates/robin-state" }
+robin-discovery = { path = "crates/robin-discovery" }
+robin-audio = { path = "crates/robin-audio" }
+robin-transport = { path = "crates/robin-transport" }
+robin-capture-win = { path = "crates/robin-capture-win" }
+robin-ui = { path = "crates/robin-ui" }
+
+# UI (anomalyco/rune pinned to dev rev)
+rune = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+
+# Core runtime & serialization
+tokio = { version = "1.44", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.1", features = ["alloc"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Discovery & Audio
+mdns-sd = "0.13"
+audiopus = "0.3.0-rc.0"
+directories = "6.0"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "b2377039a93d3b1a7354a944bec1fd4a07321742" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

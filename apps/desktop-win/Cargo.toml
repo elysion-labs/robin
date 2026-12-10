@@ -1,0 +1,17 @@
+[package]
+name = "robin-desktop-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+robin-protocol.workspace = true
+robin-state.workspace = true
+robin-discovery.workspace = true
+robin-transport.workspace = true
+robin-capture-win.workspace = true
+robin-ui.workspace = true
+rune.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

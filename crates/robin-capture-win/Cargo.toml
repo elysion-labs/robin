@@ -1,0 +1,13 @@
+[package]
+name = "robin-capture-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.17"

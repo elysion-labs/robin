@@ -1,0 +1,19 @@
+[package]
+name = "robin-mobile-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+robin-protocol.workspace = true
+robin-state.workspace = true
+robin-discovery.workspace = true
+robin-audio.workspace = true
+robin-transport.workspace = true
+robin-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
