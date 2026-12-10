@@ -1,6 +1,10 @@
-//! Standalone iOS-inspired Liquid Glass UI crate for Robin, powered by Rune (`anomalyco/rune`).
-//! Features large continuous-feel corners (`28-32pt` glass sheets, `999pt` full pills),
-//! GPU `backdrop_blur`, specular `border_gradient`, and flat iOS grouped lists (zero card-in-card).
+//! Standalone Robin UI crate powered by Rune (`anomalyco/rune`).
+//! Unified design across Windows Desktop and Android Mobile:
+//! - Pure OLED black canvas (`#000000`) + `28pt` super-rounded matte cards (`#131418`)
+//! - Floating bottom **Liquid Glass** tab dock (`backdrop_blur(32)` + crisp specular rim)
+//!   that visibly refracts content underneath
+//! - 120Hz analytic spring animations for press squash/pop (`press_scale` + `PLAYFUL`),
+//!   hover lift, active pill transitions, and toggle switches.
 
 #![forbid(unsafe_code)]
 
@@ -9,12 +13,33 @@ use rune::tok::{motion, type_};
 use rune::{Color, Cx, El, col, el, row, text};
 use uuid::Uuid;
 
-/// Platform layout hint so the same Liquid Glass UI adapts cleanly between Windows and Android.
+/// Platform layout hint (both Windows and Android share the exact same Liquid Glass tab architecture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiPlatform {
     #[default]
     Desktop,
     Mobile,
+}
+
+/// Four primary bottom tabs shared across desktop and mobile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RobinTab {
+    #[default]
+    Dashboard,
+    Devices,
+    Audio,
+    Settings,
+}
+
+impl RobinTab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "仪表盘",
+            Self::Devices => "设备",
+            Self::Audio => "音频",
+            Self::Settings => "设置",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +77,7 @@ pub enum RobinUiAction {
 #[derive(Debug, Clone)]
 pub struct RobinUiState {
     pub platform: UiPlatform,
+    pub active_tab: RobinTab,
     pub local_device_name: String,
     pub active_output_device: String,
     pub status: StreamStatus,
@@ -64,7 +90,8 @@ pub struct RobinUiState {
     pub rtt_ms: f32,
     pub jitter_ms: f32,
     pub loss_percent: f32,
-    /// Normalized 0.0..=1.0 audio level driving the Liquid Glass visualizer.
+    pub uptime_label: String,
+    /// Normalized 0.0..=1.0 audio level driving the visualizer.
     pub audio_level: f32,
     /// 12-band normalized visualizer levels (0.0..=1.0).
     pub spectrum: [f32; 12],
@@ -76,8 +103,9 @@ impl Default for RobinUiState {
     fn default() -> Self {
         Self {
             platform: UiPlatform::Desktop,
+            active_tab: RobinTab::Dashboard,
             local_device_name: "Robin Studio".into(),
-            active_output_device: "System Audio Loopback".into(),
+            active_output_device: "System Loopback".into(),
             status: StreamStatus::Idle,
             codec: CodecConfig::default(),
             buffer_profile: BufferProfile::Balanced,
@@ -88,6 +116,7 @@ impl Default for RobinUiState {
             rtt_ms: 0.0,
             jitter_ms: 0.0,
             loss_percent: 0.0,
+            uptime_label: "00:00:00".into(),
             audio_level: 0.0,
             spectrum: [0.15; 12],
             devices: Vec::new(),
@@ -105,7 +134,6 @@ impl RobinUiState {
         self.pending_actions.push(action);
     }
 
-    /// Update the 12-bar visualizer smoothly from a scalar RMS level.
     pub fn set_audio_level(&mut self, rms: f32) {
         let clamped = rms.clamp(0.0, 1.0);
         self.audio_level = clamped;
@@ -116,575 +144,502 @@ impl RobinUiState {
             *slot = (clamped * w).clamp(0.12, 1.0);
         }
     }
-}
 
-/// iOS Liquid Glass color palette & specular highlight tokens (Display-P3).
-#[derive(Clone, Copy)]
-pub struct GlassPalette {
-    pub canvas_bg: Color,
-    pub orb_cyan: Color,
-    pub orb_indigo: Color,
-    pub orb_teal: Color,
-    pub glass_surface: Color,
-    pub glass_surface_elevated: Color,
-    pub specular_top: Color,
-    pub specular_bottom: Color,
-    pub hairline: Color,
-    pub glass_hover: Color,
-    pub glass_press: Color,
-    pub accent_cyan: Color,
-    pub accent_emerald: Color,
-    pub accent_amber: Color,
-    pub accent_rose: Color,
-    pub text_primary: Color,
-    pub text_secondary: Color,
-    pub shadow_deep: Color,
-    pub shadow_soft: Color,
-}
-
-impl GlassPalette {
-    pub fn ios_liquid_dark() -> Self {
-        Self {
-            canvas_bg: Color::p3a(0.03, 0.045, 0.09, 1.0),
-            orb_cyan: Color::p3a(0.12, 0.74, 1.0, 0.36),
-            orb_indigo: Color::p3a(0.46, 0.32, 1.0, 0.30),
-            orb_teal: Color::p3a(0.14, 0.88, 0.72, 0.22),
-            glass_surface: Color::p3a(1.0, 1.0, 1.0, 0.085),
-            glass_surface_elevated: Color::p3a(1.0, 1.0, 1.0, 0.17),
-            specular_top: Color::p3a(1.0, 1.0, 1.0, 0.36),
-            specular_bottom: Color::p3a(1.0, 1.0, 1.0, 0.08),
-            hairline: Color::p3a(1.0, 1.0, 1.0, 0.09),
-            glass_hover: Color::p3a(1.0, 1.0, 1.0, 0.14),
-            glass_press: Color::p3a(1.0, 1.0, 1.0, 0.22),
-            accent_cyan: Color::p3a(0.24, 0.82, 1.0, 1.0),
-            accent_emerald: Color::p3a(0.20, 0.90, 0.62, 1.0),
-            accent_amber: Color::p3a(1.0, 0.78, 0.28, 1.0),
-            accent_rose: Color::p3a(1.0, 0.36, 0.44, 1.0),
-            text_primary: Color::p3a(0.98, 0.99, 1.0, 0.96),
-            text_secondary: Color::p3a(0.78, 0.85, 0.95, 0.68),
-            shadow_deep: Color::p3a(0.0, 0.02, 0.06, 0.45),
-            shadow_soft: Color::p3a(0.0, 0.03, 0.08, 0.24),
+    fn bitrate_display(&self) -> String {
+        match self.codec {
+            CodecConfig::Opus { bitrate_kbps, .. } => format!("{bitrate_kbps} kbps"),
+            CodecConfig::Pcm16 { .. } => "1.54 Mbps".into(),
+            CodecConfig::Pcm24 { .. } => "2.30 Mbps".into(),
         }
     }
 }
 
-/// Large super-rounded iOS Liquid Glass sheet (`radius = 30pt`).
-fn liquid_sheet(p: GlassPalette, key: &str, pad: f32, content: El) -> El {
+/// OLED Black + Super-Rounded Matte Cards + True Liquid Glass Floating Dock palette.
+#[derive(Clone, Copy)]
+struct Palette {
+    oled_black: Color,
+    card_bg: Color,
+    sub_surface: Color,
+    sub_surface_hover: Color,
+    pill_bg: Color,
+    glass_dock_fill: Color,
+    glass_btn_fill: Color,
+    glass_active_tab: Color,
+    glass_rim_top: Color,
+    glass_rim_bottom: Color,
+    hairline: Color,
+    accent_blue: Color,
+    accent_blue_glow: Color,
+    accent_green: Color,
+    accent_green_bg: Color,
+    accent_amber: Color,
+    accent_rose: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    shadow_dock: Color,
+}
+
+impl Palette {
+    fn dark() -> Self {
+        Self {
+            oled_black: Color::p3a(0.0, 0.0, 0.0, 1.0),
+            card_bg: Color::p3a(0.085, 0.090, 0.105, 1.0),
+            sub_surface: Color::p3a(0.125, 0.132, 0.152, 1.0),
+            sub_surface_hover: Color::p3a(0.165, 0.175, 0.200, 1.0),
+            pill_bg: Color::p3a(0.155, 0.162, 0.185, 1.0),
+            glass_dock_fill: Color::p3a(0.10, 0.115, 0.15, 0.64),
+            glass_btn_fill: Color::p3a(0.14, 0.155, 0.19, 0.60),
+            glass_active_tab: Color::p3a(0.08, 0.23, 0.48, 0.68),
+            glass_rim_top: Color::p3a(1.0, 1.0, 1.0, 0.42),
+            glass_rim_bottom: Color::p3a(1.0, 1.0, 1.0, 0.11),
+            hairline: Color::p3a(1.0, 1.0, 1.0, 0.08),
+            accent_blue: Color::p3a(0.18, 0.50, 0.98, 1.0),
+            accent_blue_glow: Color::p3a(0.14, 0.42, 0.96, 0.24),
+            accent_green: Color::p3a(0.32, 0.88, 0.54, 1.0),
+            accent_green_bg: Color::p3a(0.14, 0.36, 0.20, 0.62),
+            accent_amber: Color::p3a(1.0, 0.76, 0.28, 1.0),
+            accent_rose: Color::p3a(1.0, 0.36, 0.44, 1.0),
+            text_primary: Color::p3a(0.97, 0.98, 1.0, 0.97),
+            text_secondary: Color::p3a(0.64, 0.68, 0.76, 0.88),
+            shadow_dock: Color::p3a(0.0, 0.0, 0.0, 0.65),
+        }
+    }
+}
+
+/// Super-rounded `28pt` matte surface card (`#131418`).
+fn surface_card(p: Palette, key: &str, content: El) -> El {
     col()
         .key(key)
         .w_full()
-        .padding(pad)
-        .radius(30.0)
-        .fill(p.glass_surface)
-        .backdrop_blur(28.0)
-        .border_gradient(1.0, p.specular_top, p.specular_bottom)
-        .shadow(2.0, 10.0, p.shadow_soft)
-        .shadow(16.0, 40.0, p.shadow_deep)
+        .padding(18.0)
+        .radius(28.0)
+        .fill(p.card_bg)
+        .border(1.0, Color::p3a(1.0, 1.0, 1.0, 0.055))
+        .motion(motion::SMOOTH)
         .child(content)
 }
 
-/// iOS grouped section: title sits outside above a single flat Liquid Glass sheet.
-fn ios_section(p: GlassPalette, key: &str, title: &str, rows: Vec<El>) -> El {
-    let count = rows.len();
-    let mut list = col().key(format!("{key}-list")).w_full();
-    for (idx, item) in rows.into_iter().enumerate() {
-        list = list.child(item);
-        if idx + 1 < count {
-            list = list.child(
-                el().key(format!("{key}-sep-{idx}"))
-                    .h(1.0)
-                    .ml(16.0)
-                    .mr(16.0)
-                    .fill(p.hairline)
-                    .a11y_hidden(),
-            );
-        }
-    }
-
-    col()
-        .key(key)
-        .w_full()
-        .gap(8.0)
-        .child(
-            text(title)
-                .font(type_::SECTION)
-                .color(p.text_secondary)
-                .ml(14.0),
-        )
-        .child(liquid_sheet(p, &format!("{key}-sheet"), 6.0, list))
-}
-
-fn status_pill(p: GlassPalette, status: StreamStatus) -> El {
-    let (label, dot_color) = match status {
-        StreamStatus::Idle => ("Ready", p.text_secondary),
-        StreamStatus::Discovering => ("Listening", p.accent_cyan),
-        StreamStatus::Connecting => ("Connecting", p.accent_amber),
-        StreamStatus::Streaming => ("Live", p.accent_emerald),
-        StreamStatus::Reconnecting { .. } => ("Reconnecting", p.accent_amber),
-    };
-
-    row()
-        .key("status-badge")
-        .px(14.0)
-        .py(7.0)
-        .gap(8.0)
-        .center_y()
-        .radius(999.0)
-        .fill(p.glass_surface_elevated)
-        .backdrop_blur(20.0)
-        .border_gradient(1.0, p.specular_top, p.specular_bottom)
-        .child(
-            el().key("status-dot")
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(dot_color),
-        )
-        .child(text(label).font(type_::SECTION).color(p.text_primary))
-}
-
-/// Full-pill iOS Segmented Control for Opus vs Lossless PCM.
-fn ios_codec_segmented(p: GlassPalette, current: CodecConfig) -> El {
-    let is_lossless = current.is_lossless();
-
-    let opus_seg = el()
-        .key("codec-opus")
-        .role("button")
-        .label("Opus Low Latency")
-        .focusable(true)
-        .grow(1.0)
-        .py(9.0)
-        .center()
-        .radius(999.0)
-        .fill(if !is_lossless {
-            p.glass_surface_elevated
-        } else {
-            Color::p3a(0.0, 0.0, 0.0, 0.0)
-        })
-        .border_gradient(
-            if !is_lossless { 1.0 } else { 0.0 },
-            p.specular_top,
-            p.specular_bottom,
-        )
-        .hover(p.glass_hover)
-        .press(p.glass_press)
+/// Tactile interactive wrapper with elastic hover lift + press squash & bouncy pop-back.
+fn interactive(el: El) -> El {
+    el.focusable(true)
+        .hover_scale(1.025)
+        .press_scale(0.93)
+        .press_brightness(1.10)
+        .press_motion(motion::SNAPPY, motion::PLAYFUL)
         .motion(motion::SNAPPY)
-        .on_press(|s: &mut RobinUiState| {
-            let next = CodecConfig::Opus {
-                bitrate_kbps: 192,
-                frame_ms: 10,
-                fec: true,
-            };
-            s.codec = next;
-            s.push_action(RobinUiAction::SwitchCodec(next));
-        })
-        .child(
-            text("Opus · 192k")
-                .font(type_::BODY)
-                .color(if !is_lossless {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                }),
-        );
-
-    let pcm_seg = el()
-        .key("codec-pcm")
-        .role("button")
-        .label("Lossless PCM")
-        .focusable(true)
-        .grow(1.0)
-        .py(9.0)
-        .center()
-        .radius(999.0)
-        .fill(if is_lossless {
-            p.glass_surface_elevated
-        } else {
-            Color::p3a(0.0, 0.0, 0.0, 0.0)
-        })
-        .border_gradient(
-            if is_lossless { 1.0 } else { 0.0 },
-            p.specular_top,
-            p.specular_bottom,
-        )
-        .hover(p.glass_hover)
-        .press(p.glass_press)
-        .motion(motion::SNAPPY)
-        .on_press(|s: &mut RobinUiState| {
-            let next = CodecConfig::Pcm16 { frame_ms: 5 };
-            s.codec = next;
-            s.push_action(RobinUiAction::SwitchCodec(next));
-        })
-        .child(
-            text("Lossless PCM")
-                .font(type_::BODY)
-                .color(if is_lossless {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                }),
-        );
-
-    row()
-        .key("codec-pill")
-        .w_full()
-        .padding(4.0)
-        .gap(4.0)
-        .radius(999.0)
-        .fill(Color::p3a(0.0, 0.0, 0.0, 0.22))
-        .child(opus_seg)
-        .child(pcm_seg)
 }
 
-/// Frameless iOS pill selector for Jitter Buffer profile (no heavy borders).
-fn buffer_selector_row(p: GlassPalette, current: BufferProfile) -> El {
-    let mk_pill = |key: &'static str, label: &'static str, profile: BufferProfile| {
-        let active = current == profile;
-        el().key(key)
+fn header_bar(p: Palette, s: &RobinUiState) -> El {
+    let mute_circle = interactive(
+        el().key("mute-btn")
             .role("button")
-            .label(label)
-            .focusable(true)
-            .px(12.0)
-            .py(6.0)
-            .radius(999.0)
-            .fill(if active {
-                p.glass_surface_elevated
-            } else {
-                Color::p3a(0.0, 0.0, 0.0, 0.0)
-            })
-            .hover(p.glass_hover)
-            .press(p.glass_press)
-            .motion(motion::SNAPPY)
-            .on_press(move |s: &mut RobinUiState| {
-                s.buffer_profile = profile;
-                s.push_action(RobinUiAction::SetBufferProfile(profile));
-            })
-            .child(text(label).font(type_::SECTION).color(if active {
-                p.text_primary
-            } else {
-                p.text_secondary
-            }))
-    };
-
-    row()
-        .key("buffer-row")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .px(4.0)
-        .child(text("Buffer").font(type_::SECTION).color(p.text_secondary))
-        .child(
-            row()
-                .key("buffer-pills")
-                .gap(4.0)
-                .child(mk_pill("buf-ultra", "20ms", BufferProfile::UltraLow))
-                .child(mk_pill("buf-bal", "Balanced", BufferProfile::Balanced))
-                .child(mk_pill("buf-stable", "Stable", BufferProfile::Stable)),
-        )
-}
-
-/// Frameless floating audio visualizer directly on the hero Liquid Glass sheet.
-fn floating_spectrum(p: GlassPalette, s: &RobinUiState) -> El {
-    let active = matches!(s.status, StreamStatus::Streaming) && !s.muted;
-    let mut bars = row()
-        .key("spectrum-bars")
-        .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .justify_between();
-
-    for (idx, level) in s.spectrum.iter().enumerate() {
-        let bar_h = if active {
-            (level.clamp(0.12, 1.0) * 32.0).max(6.0)
-        } else {
-            5.0
-        };
-        let color = if !active {
-            Color::p3a(1.0, 1.0, 1.0, 0.20)
-        } else if idx % 3 == 0 {
-            p.accent_cyan
-        } else if idx % 3 == 1 {
-            p.accent_emerald
-        } else {
-            Color::p3a(0.62, 0.78, 1.0, 0.92)
-        };
-        bars = bars.child(
-            el().key(format!("bar-{idx}"))
-                .size(6.0, bar_h)
-                .radius(999.0)
-                .fill(color)
-                .motion(motion::SNAPPY),
-        );
-    }
-    bars
-}
-
-/// Clean frameless 3-column iOS typographic telemetry strip separated by hairline dividers.
-fn telemetry_strip(p: GlassPalette, s: &RobinUiState) -> El {
-    let metric = |key: &str, label: &str, val: String| {
-        col()
-            .key(key)
-            .grow(1.0)
+            .label(if s.muted { "取消静音" } else { "静音" })
+            .size(42.0, 42.0)
             .center()
-            .gap(2.0)
-            .child(text(val).font(type_::BODY).color(p.text_primary))
-            .child(text(label).font(type_::SECTION).color(p.text_secondary))
-    };
-
-    let vdiv = |key: &str| {
-        el().key(key)
-            .size(1.0, 24.0)
-            .fill(p.hairline)
-            .a11y_hidden()
-    };
-
-    row()
-        .key("telemetry-row")
-        .w_full()
-        .py(4.0)
-        .center_y()
-        .child(metric("rtt", "Latency", format!("{:.1} ms", s.rtt_ms)))
-        .child(vdiv("t-sep-1"))
-        .child(metric("jitter", "Jitter", format!("{:.1} ms", s.jitter_ms)))
-        .child(vdiv("t-sep-2"))
-        .child(metric("loss", "Loss", format!("{:.2}%", s.loss_percent)))
-}
-
-/// Flat iOS Settings-style toggle row (no inner border/card).
-fn ios_toggle_row(
-    p: GlassPalette,
-    key: &str,
-    label: &str,
-    on: bool,
-    on_toggle: fn(&mut RobinUiState),
-) -> El {
-    let knob = el()
-        .key(format!("{key}-knob"))
-        .size(22.0, 22.0)
-        .radius(11.0)
-        .fill(p.text_primary)
-        .absolute(if on { 22.0 } else { 2.0 }, 2.0);
-
-    let switch = el()
-        .key(format!("{key}-switch"))
-        .role("switch")
-        .label(label)
-        .checked(on)
-        .focusable(true)
-        .size(46.0, 26.0)
-        .radius(999.0)
-        .fill(if on {
-            p.accent_emerald
-        } else {
-            Color::p3a(1.0, 1.0, 1.0, 0.18)
-        })
-        .motion(motion::SNAPPY)
-        .on_press(on_toggle)
-        .child(knob);
-
-    row()
-        .key(key)
-        .w_full()
-        .px(16.0)
-        .py(11.0)
-        .center_y()
-        .justify_between()
-        .radius(24.0)
-        .hover(p.glass_hover)
-        .child(text(label).font(type_::BODY).color(p.text_primary))
-        .child(switch)
-}
-
-/// Root Rune view function shared by both Windows Desktop and Android Mobile.
-pub fn robin_view(s: &RobinUiState, _cx: &mut Cx<RobinUiState>) -> El {
-    let p = GlassPalette::ios_liquid_dark();
-    let is_streaming = matches!(s.status, StreamStatus::Streaming);
-    let pad = match s.platform {
-        UiPlatform::Desktop => 22.0,
-        UiPlatform::Mobile => 16.0,
-    };
-
-    // Soft ambient liquid light blobs behind the glass sheets.
-    let orb_top = el()
-        .key("orb-top")
-        .size(240.0, 240.0)
-        .radius(120.0)
-        .fill(p.orb_cyan)
-        .blur(70.0)
-        .absolute(-30.0, -50.0)
-        .a11y_hidden();
-
-    let orb_mid = el()
-        .key("orb-mid")
-        .size(210.0, 210.0)
-        .radius(105.0)
-        .fill(p.orb_teal)
-        .blur(64.0)
-        .absolute(210.0, 150.0)
-        .a11y_hidden();
-
-    let orb_bottom = el()
-        .key("orb-bottom")
-        .size(280.0, 280.0)
-        .radius(140.0)
-        .fill(p.orb_indigo)
-        .blur(78.0)
-        .absolute(30.0, 470.0)
-        .a11y_hidden();
-
-    // Header
-    let header = row()
-        .key("header")
-        .w_full()
-        .px(6.0)
-        .center_y()
-        .justify_between()
-        .child(
-            col()
-                .key("brand")
-                .gap(2.0)
-                .child(text("Robin").font(type_::TITLE).color(p.text_primary))
-                .child(
-                    text(s.active_output_device.clone())
-                        .font(type_::SECTION)
-                        .color(p.text_secondary),
-                ),
-        )
-        .child(status_pill(p, s.status));
-
-    // Floating full-pill action buttons (Mute + Start/Stop)
-    let mute_pill = el()
-        .key("mute-btn")
-        .role("button")
-        .label(if s.muted { "Unmute" } else { "Mute" })
-        .focusable(true)
-        .px(20.0)
-        .py(13.0)
-        .center()
-        .radius(999.0)
-        .fill(if s.muted {
-            Color::p3a(1.0, 0.36, 0.44, 0.28)
-        } else {
-            p.glass_surface_elevated
-        })
-        .border_gradient(1.0, p.specular_top, p.specular_bottom)
-        .hover(p.glass_hover)
-        .press(p.glass_press)
-        .motion(motion::SNAPPY)
-        .on_press(|s: &mut RobinUiState| {
-            s.muted = !s.muted;
-            let v = s.muted;
-            s.push_action(RobinUiAction::ToggleMute(v));
-        })
-        .child(
-            text(if s.muted { "Muted" } else { "Mute" })
-                .font(type_::BODY)
-                .color(if s.muted {
-                    p.accent_rose
-                } else {
-                    p.text_primary
-                }),
-        );
-
-    let primary_pill = el()
-        .key("primary-cta")
-        .role("button")
-        .label(if is_streaming {
-            "Stop Streaming"
-        } else {
-            "Start Streaming"
-        })
-        .focusable(true)
-        .grow(1.0)
-        .py(13.0)
-        .center()
-        .radius(999.0)
-        .fill(if is_streaming {
-            Color::p3a(0.95, 0.30, 0.36, 0.34)
-        } else {
-            Color::p3a(0.22, 0.82, 1.0, 0.30)
-        })
-        .border_gradient(1.0, p.specular_top, p.specular_bottom)
-        .hover(p.glass_hover)
-        .press(p.glass_press)
-        .motion(motion::SNAPPY)
-        .on_press(|s: &mut RobinUiState| {
-            s.status = match s.status {
-                StreamStatus::Streaming => StreamStatus::Idle,
-                _ => StreamStatus::Streaming,
-            };
-            s.push_action(RobinUiAction::ToggleStream);
-        })
-        .child(
-            text(if is_streaming {
-                "Stop Streaming"
+            .radius(999.0)
+            .fill(if s.muted {
+                Color::p3a(0.95, 0.28, 0.36, 0.34)
             } else {
-                "Start Streaming"
+                p.glass_btn_fill
             })
-            .font(type_::BODY)
-            .color(p.text_primary),
-        );
-
-    // Single airy Hero Liquid Glass sheet (no nested cards inside)
-    let hero_sheet = liquid_sheet(
-        p,
-        "hero-card",
-        18.0,
-        col()
-            .key("hero-inner")
-            .w_full()
-            .gap(14.0)
-            .child(ios_codec_segmented(p, s.codec))
-            .child(buffer_selector_row(p, s.buffer_profile))
-            .child(floating_spectrum(p, s))
-            .child(telemetry_strip(p, s))
+            .backdrop_blur(22.0)
+            .border_gradient(1.0, p.glass_rim_top, p.glass_rim_bottom)
+            .on_press(|state: &mut RobinUiState| {
+                state.muted = !state.muted;
+                let v = state.muted;
+                state.push_action(RobinUiAction::ToggleMute(v));
+            })
             .child(
-                row()
-                    .key("cta-row")
-                    .w_full()
-                    .gap(10.0)
-                    .child(mute_pill)
-                    .child(primary_pill),
+                text(if s.muted { "静" } else { "音" })
+                    .font(type_::SECTION)
+                    .color(if s.muted {
+                        p.accent_rose
+                    } else {
+                        p.text_primary
+                    }),
             ),
     );
 
-    // iOS Grouped Section: Nearby Devices (flat rows, no card-in-card)
-    let device_rows: Vec<El> = if s.devices.is_empty() {
-        vec![
+    row()
+        .key("top-header")
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(s.active_tab.title())
+                .font(type_::TITLE)
+                .color(p.text_primary),
+        )
+        .child(mute_circle)
+}
+
+/// Dashboard Tab (`仪表盘`)
+fn dashboard_tab(p: Palette, s: &RobinUiState) -> El {
+    let is_live = matches!(s.status, StreamStatus::Streaming);
+    let (status_text, dot_color, badge_bg) = match s.status {
+        StreamStatus::Streaming => ("运行中", p.accent_green, p.accent_green_bg),
+        StreamStatus::Discovering => ("监听中", p.accent_blue, Color::p3a(0.10, 0.24, 0.48, 0.55)),
+        StreamStatus::Connecting | StreamStatus::Reconnecting { .. } => {
+            ("重连中", p.accent_amber, Color::p3a(0.42, 0.30, 0.08, 0.55))
+        }
+        StreamStatus::Idle => ("已暂停", p.text_secondary, p.pill_bg),
+    };
+
+    let primary_host = s
+        .devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| d.address.clone())
+        .unwrap_or_else(|| s.local_device_name.clone());
+
+    let peer_label = s
+        .devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "等待连接".into());
+
+    // Soft blue aura behind the right-side primary play/pause button
+    let right_aura = el()
+        .key("hero-blue-aura")
+        .size(180.0, 180.0)
+        .radius(90.0)
+        .fill(p.accent_blue_glow)
+        .blur(46.0)
+        .absolute(215.0, -10.0)
+        .a11y_hidden();
+
+    let status_badge = row()
+        .key("status-pill")
+        .px(10.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .radius(999.0)
+        .fill(badge_bg)
+        .child(
+            el().key("status-dot")
+                .size(7.0, 7.0)
+                .radius(4.0)
+                .fill(dot_color),
+        )
+        .child(text(status_text).font(type_::SECTION).color(dot_color));
+
+    let tag = |key: &str, label: &str| {
+        el().key(key)
+            .px(10.0)
+            .py(4.0)
+            .radius(999.0)
+            .fill(p.pill_bg)
+            .child(text(label).font(type_::SECTION).color(p.text_secondary))
+    };
+
+    // Expressive vibrant blue Play/Pause button with elastic press-and-pop spring
+    let play_btn = interactive(
+        el().key("primary-cta")
+            .role("button")
+            .label(if is_live { "暂停串流" } else { "开始串流" })
+            .size(66.0, 66.0)
+            .center()
+            .radius(24.0)
+            .fill(p.accent_blue)
+            .border_gradient(
+                1.0,
+                Color::p3a(0.60, 0.82, 1.0, 0.55),
+                Color::p3a(0.10, 0.32, 0.80, 0.20),
+            )
+            .shadow(6.0, 22.0, Color::p3a(0.14, 0.44, 0.98, 0.45))
+            .on_press(|state: &mut RobinUiState| {
+                state.status = match state.status {
+                    StreamStatus::Streaming => StreamStatus::Idle,
+                    _ => StreamStatus::Streaming,
+                };
+                state.push_action(RobinUiAction::ToggleStream);
+            })
+            .child(
+                text(if is_live { "II" } else { "▶" })
+                    .font(type_::TITLE)
+                    .color(p.text_primary),
+            ),
+    );
+
+    let hero_content = col()
+        .key("hero-content")
+        .w_full()
+        .gap(14.0)
+        .child(
             row()
-                .key("dev-empty")
+                .key("hero-row-top")
                 .w_full()
-                .px(16.0)
-                .py(14.0)
+                .center_y()
+                .justify_between()
                 .child(
-                    text("Scanning local network via mDNS & UDP…")
-                        .font(type_::SECTION)
-                        .color(p.text_secondary),
+                    col()
+                        .key("hero-left")
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .key("status-row")
+                                .gap(10.0)
+                                .center_y()
+                                .child(text("状态").font(type_::BODY).color(p.text_primary))
+                                .child(status_badge),
+                        )
+                        .child(text(primary_host).font(type_::TITLE).color(p.text_primary))
+                        .child(
+                            row()
+                                .key("tag-row")
+                                .gap(8.0)
+                                .child(tag("tag-codec", s.codec.label()))
+                                .child(tag("tag-rate", "48kHz 立体声")),
+                        ),
+                )
+                .child(play_btn),
+        )
+        .child(
+            row()
+                .key("hero-meta")
+                .w_full()
+                .gap(28.0)
+                .child(
+                    col()
+                        .key("meta-uptime")
+                        .gap(2.0)
+                        .child(text("运行时长").font(type_::SECTION).color(p.text_secondary))
+                        .child(
+                            text(s.uptime_label.clone())
+                                .font(type_::BODY)
+                                .color(p.text_primary),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("meta-peer")
+                        .gap(2.0)
+                        .child(text("已连接设备").font(type_::SECTION).color(p.text_secondary))
+                        .child(text(peer_label).font(type_::BODY).color(p.text_primary)),
                 ),
-        ]
+        );
+
+    let hero_card = el()
+        .key("hero-card")
+        .w_full()
+        .radius(28.0)
+        .clip_rounded(28.0)
+        .fill(p.card_bg)
+        .border(1.0, Color::p3a(1.0, 1.0, 1.0, 0.06))
+        .child(right_aura)
+        .child(col().key("hero-pad").w_full().padding(18.0).child(hero_content));
+
+    // Card 2: 实时链路速率与延迟 (2-column dark metric tiles, matching reference screenshot)
+    let metric_tile = |key: &str, title: &str, big_val: String, sub_val: String, accent: Color| {
+        col()
+            .key(key)
+            .grow(1.0)
+            .padding(14.0)
+            .gap(6.0)
+            .radius(20.0)
+            .fill(p.sub_surface)
+            .child(text(title).font(type_::SECTION).color(accent))
+            .child(text(big_val).font(type_::TITLE).color(p.text_primary))
+            .child(text(sub_val).font(type_::SECTION).color(p.text_secondary))
+    };
+
+    let speed_card = surface_card(
+        p,
+        "speed-card",
+        col()
+            .key("speed-inner")
+            .w_full()
+            .gap(12.0)
+            .child(text("串流质量").font(type_::BODY).color(p.text_primary))
+            .child(
+                row()
+                    .key("speed-grid")
+                    .w_full()
+                    .gap(10.0)
+                    .child(metric_tile(
+                        "tile-rtt",
+                        "↑ 端到端延迟",
+                        format!("{:.1} ms", s.rtt_ms),
+                        format!("抖动 {:.1} ms", s.jitter_ms),
+                        p.accent_green,
+                    ))
+                    .child(metric_tile(
+                        "tile-rate",
+                        "↓ 实时码率",
+                        s.bitrate_display(),
+                        format!("丢包 {:.2}%", s.loss_percent),
+                        p.accent_blue,
+                    )),
+            ),
+    );
+
+    // Card 3: 编码模式 (3-way expressive blue pill selector, matching reference screenshot's 规则/全局/直连)
+    let codec_btn = |key: &'static str, label: &'static str, active: bool, target: CodecConfig| {
+        interactive(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .grow(1.0)
+                .py(14.0)
+                .center()
+                .radius(999.0)
+                .fill(if active { p.accent_blue } else { p.sub_surface })
+                .hover_fill(if active {
+                    p.accent_blue
+                } else {
+                    p.sub_surface_hover
+                })
+                .on_press(move |state: &mut RobinUiState| {
+                    state.codec = target;
+                    state.push_action(RobinUiAction::SwitchCodec(target));
+                })
+                .child(text(label).font(type_::BODY).color(if active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })),
+        )
+    };
+
+    let codec_card = surface_card(
+        p,
+        "codec-card",
+        col()
+            .key("codec-inner")
+            .w_full()
+            .gap(12.0)
+            .child(text("音频模式").font(type_::BODY).color(p.text_primary))
+            .child(
+                row()
+                    .key("codec-row")
+                    .w_full()
+                    .gap(8.0)
+                    .child(codec_btn(
+                        "codec-opus",
+                        "Opus",
+                        matches!(s.codec, CodecConfig::Opus { .. }),
+                        CodecConfig::Opus {
+                            bitrate_kbps: 192,
+                            frame_ms: 10,
+                            fec: true,
+                        },
+                    ))
+                    .child(codec_btn(
+                        "codec-pcm",
+                        "PCM 16",
+                        matches!(s.codec, CodecConfig::Pcm16 { .. }),
+                        CodecConfig::Pcm16 { frame_ms: 5 },
+                    ))
+                    .child(codec_btn(
+                        "codec-pcm24",
+                        "PCM 24",
+                        matches!(s.codec, CodecConfig::Pcm24 { .. }),
+                        CodecConfig::Pcm24 { frame_ms: 5 },
+                    )),
+            ),
+    );
+
+    // Card 4: Overview summary card that sits right behind the floating Liquid Glass dock
+    let overview_card = surface_card(
+        p,
+        "overview-card",
+        col()
+            .key("overview-inner")
+            .w_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .key("ov-head")
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(text("传输概况").font(type_::BODY).color(p.text_primary))
+                    .child(
+                        text(s.active_output_device.clone())
+                            .font(type_::SECTION)
+                            .color(p.text_secondary),
+                    ),
+            )
+            .child(
+                row()
+                    .key("ov-nums")
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        col()
+                            .key("ov-buf")
+                            .gap(2.0)
+                            .child(
+                                text(format!("{} ms", s.buffer_profile.target_ms()))
+                                    .font(type_::TITLE)
+                                    .color(p.text_primary),
+                            )
+                            .child(text("目标缓冲").font(type_::SECTION).color(p.text_secondary)),
+                    )
+                    .child(
+                        col()
+                            .key("ov-dev")
+                            .gap(2.0)
+                            .child(
+                                text(format!("{}", s.devices.len()))
+                                    .font(type_::TITLE)
+                                    .color(p.text_primary),
+                            )
+                            .child(text("局域网设备").font(type_::SECTION).color(p.text_secondary)),
+                    )
+                    .child(
+                        col()
+                            .key("ov-proto")
+                            .gap(2.0)
+                            .child(text("UDP").font(type_::TITLE).color(p.text_primary))
+                            .child(text("自定义帧").font(type_::SECTION).color(p.text_secondary)),
+                    ),
+            ),
+    );
+
+    col()
+        .key("tab-dashboard")
+        .w_full()
+        .gap(14.0)
+        .child(hero_card)
+        .child(speed_card)
+        .child(codec_card)
+        .child(overview_card)
+}
+
+/// Devices Tab (`设备`)
+fn devices_tab(p: Palette, s: &RobinUiState) -> El {
+    let mut rows = col().key("dev-list").w_full().gap(10.0);
+    if s.devices.is_empty() {
+        rows = rows.child(
+            text("正在通过 mDNS 与局域网 UDP 广播扫描设备…")
+                .font(type_::SECTION)
+                .color(p.text_secondary),
+        );
     } else {
-        s.devices
-            .iter()
-            .map(|dev| {
-                let dev_id = dev.device_id;
+        for dev in &s.devices {
+            let dev_id = dev.device_id;
+            let connected = dev.connected;
+            rows = rows.child(interactive(
                 row()
                     .key(format!("dev-{dev_id}"))
                     .w_full()
-                    .px(16.0)
-                    .py(12.0)
+                    .padding(14.0)
                     .center_y()
                     .justify_between()
-                    .radius(24.0)
-                    .hover(p.glass_hover)
-                    .press(p.glass_press)
-                    .focusable(true)
+                    .radius(20.0)
+                    .fill(p.sub_surface)
+                    .hover_fill(p.sub_surface_hover)
                     .on_press(move |state: &mut RobinUiState| {
                         state.push_action(RobinUiAction::SelectDevice(dev_id));
                     })
                     .child(
                         col()
-                            .key(format!("dev-info-{dev_id}"))
+                            .key(format!("dev-meta-{dev_id}"))
                             .gap(2.0)
                             .child(text(dev.name.clone()).font(type_::BODY).color(p.text_primary))
                             .child(
@@ -694,81 +649,314 @@ pub fn robin_view(s: &RobinUiState, _cx: &mut Cx<RobinUiState>) -> El {
                             ),
                     )
                     .child(
-                        text(if dev.connected { "Connected" } else { "Connect" })
-                            .font(type_::SECTION)
-                            .color(if dev.connected {
-                                p.accent_emerald
+                        el().key(format!("dev-pill-{dev_id}"))
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(999.0)
+                            .fill(if connected {
+                                p.accent_green_bg
                             } else {
-                                p.accent_cyan
-                            }),
-                    )
-            })
-            .collect()
+                                p.accent_blue
+                            })
+                            .child(
+                                text(if connected { "已连接" } else { "连接" })
+                                    .font(type_::SECTION)
+                                    .color(if connected {
+                                        p.accent_green
+                                    } else {
+                                        p.text_primary
+                                    }),
+                            ),
+                    ),
+            ));
+        }
+    }
+
+    surface_card(
+        p,
+        "devices-panel",
+        col()
+            .key("devices-panel-inner")
+            .w_full()
+            .gap(12.0)
+            .child(text("局域网发现").font(type_::BODY).color(p.text_primary))
+            .child(rows),
+    )
+}
+
+/// Audio Tab (`音频`)
+fn audio_tab(p: Palette, s: &RobinUiState) -> El {
+    let active = matches!(s.status, StreamStatus::Streaming) && !s.muted;
+    let mut bars = row()
+        .key("spectrum-bars")
+        .w_full()
+        .h(56.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .radius(20.0)
+        .fill(p.sub_surface);
+
+    for (idx, level) in s.spectrum.iter().enumerate() {
+        let bar_h = if active {
+            (level.clamp(0.12, 1.0) * 38.0).max(6.0)
+        } else {
+            6.0
+        };
+        let color = if !active {
+            Color::p3a(1.0, 1.0, 1.0, 0.16)
+        } else if idx % 2 == 0 {
+            p.accent_blue
+        } else {
+            p.accent_green
+        };
+        bars = bars.child(
+            el().key(format!("bar-{idx}"))
+                .size(8.0, bar_h)
+                .radius(999.0)
+                .fill(color)
+                .motion(motion::SNAPPY),
+        );
+    }
+
+    let buf_btn = |key: &'static str, label: &'static str, profile: BufferProfile| {
+        let selected = s.buffer_profile == profile;
+        interactive(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .grow(1.0)
+                .py(12.0)
+                .center()
+                .radius(999.0)
+                .fill(if selected { p.accent_blue } else { p.sub_surface })
+                .hover_fill(if selected {
+                    p.accent_blue
+                } else {
+                    p.sub_surface_hover
+                })
+                .on_press(move |state: &mut RobinUiState| {
+                    state.buffer_profile = profile;
+                    state.push_action(RobinUiAction::SetBufferProfile(profile));
+                })
+                .child(text(label).font(type_::BODY).color(if selected {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })),
+        )
     };
 
-    let devices_section = ios_section(p, "devices-card", "NEARBY DEVICES", device_rows);
+    col()
+        .key("tab-audio")
+        .w_full()
+        .gap(14.0)
+        .child(surface_card(
+            p,
+            "audio-viz-card",
+            col()
+                .key("viz-inner")
+                .w_full()
+                .gap(12.0)
+                .child(text("实时音频电平").font(type_::BODY).color(p.text_primary))
+                .child(bars),
+        ))
+        .child(surface_card(
+            p,
+            "audio-buf-card",
+            col()
+                .key("buf-inner")
+                .w_full()
+                .gap(12.0)
+                .child(text("抖动缓冲档位").font(type_::BODY).color(p.text_primary))
+                .child(
+                    row()
+                        .key("buf-row")
+                        .w_full()
+                        .gap(8.0)
+                        .child(buf_btn("buf-ultra", "极速 20ms", BufferProfile::UltraLow))
+                        .child(buf_btn("buf-bal", "均衡 35ms", BufferProfile::Balanced))
+                        .child(buf_btn("buf-stable", "稳定 70ms", BufferProfile::Stable)),
+                ),
+        ))
+}
 
-    // iOS Grouped Section: Continuity (flat toggle rows)
-    let mut continuity_rows = vec![
-        ios_toggle_row(
-            p,
+/// Settings Tab (`设置`)
+fn settings_tab(p: Palette, s: &RobinUiState) -> El {
+    let toggle_row = |key: &str, label: &str, on: bool, flip: fn(&mut RobinUiState)| {
+        let knob = el()
+            .key(format!("{key}-knob"))
+            .size(22.0, 22.0)
+            .radius(11.0)
+            .fill(p.text_primary)
+            .absolute(if on { 22.0 } else { 2.0 }, 2.0)
+            .motion(motion::PLAYFUL);
+
+        let switch = interactive(
+            el().key(format!("{key}-switch"))
+                .role("switch")
+                .label(label)
+                .checked(on)
+                .size(46.0, 26.0)
+                .radius(999.0)
+                .fill(if on { p.accent_blue } else { p.pill_bg })
+                .on_press(flip)
+                .child(knob),
+        );
+
+        row()
+            .key(key)
+            .w_full()
+            .py(10.0)
+            .center_y()
+            .justify_between()
+            .child(text(label).font(type_::BODY).color(p.text_primary))
+            .child(switch)
+    };
+
+    let sep = |key: &str| {
+        el().key(key)
+            .w_full()
+            .h(1.0)
+            .fill(p.hairline)
+            .a11y_hidden()
+    };
+
+    let mut items = col()
+        .key("settings-list")
+        .w_full()
+        .gap(4.0)
+        .child(text("连续性与恢复").font(type_::BODY).color(p.text_primary))
+        .child(toggle_row(
             "auto-reconnect",
-            "Auto Reconnect",
+            "断线自动重连",
             s.auto_reconnect,
-            |s| {
-                s.auto_reconnect = !s.auto_reconnect;
-                let v = s.auto_reconnect;
-                s.push_action(RobinUiAction::ToggleAutoReconnect(v));
+            |state| {
+                state.auto_reconnect = !state.auto_reconnect;
+                let v = state.auto_reconnect;
+                state.push_action(RobinUiAction::ToggleAutoReconnect(v));
             },
-        ),
-        ios_toggle_row(
-            p,
+        ))
+        .child(sep("set-sep-1"))
+        .child(toggle_row(
             "auto-resume",
-            "Resume on Restart",
+            "重启自动恢复",
             s.auto_resume,
-            |s| {
-                s.auto_resume = !s.auto_resume;
-                let v = s.auto_resume;
-                s.push_action(RobinUiAction::ToggleAutoResume(v));
+            |state| {
+                state.auto_resume = !state.auto_resume;
+                let v = state.auto_resume;
+                state.push_action(RobinUiAction::ToggleAutoResume(v));
             },
-        ),
-    ];
+        ));
 
     if s.platform == UiPlatform::Desktop {
-        continuity_rows.push(ios_toggle_row(
-            p,
+        items = items.child(sep("set-sep-2")).child(toggle_row(
             "launch-startup",
-            "Launch on Startup",
+            "开机自动启动",
             s.launch_on_startup,
-            |s| {
-                s.launch_on_startup = !s.launch_on_startup;
-                let v = s.launch_on_startup;
-                s.push_action(RobinUiAction::ToggleLaunchOnStartup(v));
+            |state| {
+                state.launch_on_startup = !state.launch_on_startup;
+                let v = state.launch_on_startup;
+                state.push_action(RobinUiAction::ToggleLaunchOnStartup(v));
             },
         ));
     }
 
-    let continuity_section = ios_section(p, "recovery-card", "CONTINUITY", continuity_rows);
+    surface_card(p, "settings-card", items)
+}
 
-    let foreground = col()
-        .key("foreground")
+/// Floating iOS 26 Liquid Glass Bottom Tab Dock (`backdrop_blur(32)` + specular rim + bouncy active pill).
+fn liquid_glass_dock(p: Palette, active: RobinTab) -> El {
+    let tab_item = |key: &'static str, icon: &'static str, tab: RobinTab| {
+        let is_active = active == tab;
+        interactive(
+            col()
+                .key(key)
+                .role("button")
+                .label(tab.title())
+                .grow(1.0)
+                .py(8.0)
+                .gap(2.0)
+                .center()
+                .radius(999.0)
+                .fill(if is_active {
+                    p.glass_active_tab
+                } else {
+                    Color::p3a(0.0, 0.0, 0.0, 0.0)
+                })
+                .border_gradient(
+                    if is_active { 1.0 } else { 0.0 },
+                    Color::p3a(0.55, 0.80, 1.0, 0.40),
+                    Color::p3a(0.18, 0.48, 0.96, 0.12),
+                )
+                .on_press(move |state: &mut RobinUiState| {
+                    state.active_tab = tab;
+                })
+                .child(text(icon).font(type_::BODY).color(if is_active {
+                    p.accent_blue
+                } else {
+                    p.text_secondary
+                }))
+                .child(text(tab.title()).font(type_::SECTION).color(if is_active {
+                    p.accent_blue
+                } else {
+                    p.text_secondary
+                })),
+        )
+    };
+
+    let dock = row()
+        .key("liquid-dock")
+        .w_full()
+        .padding(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(999.0)
+        .fill(p.glass_dock_fill)
+        .backdrop_blur(32.0)
+        .border_gradient(1.2, p.glass_rim_top, p.glass_rim_bottom)
+        .shadow(10.0, 32.0, p.shadow_dock)
+        .child(tab_item("tab-btn-dashboard", "⊞", RobinTab::Dashboard))
+        .child(tab_item("tab-btn-devices", "◎", RobinTab::Devices))
+        .child(tab_item("tab-btn-audio", "ılı", RobinTab::Audio))
+        .child(tab_item("tab-btn-settings", "⚙", RobinTab::Settings));
+
+    // Anchor dock floating above the bottom edge so cards scroll/peek underneath the glass.
+    el().key("dock-anchor")
+        .w_full()
+        .px(18.0)
+        .absolute(0.0, 692.0)
+        .child(dock)
+}
+
+/// Root Rune view function shared identically by Windows Desktop and Android Mobile.
+pub fn robin_view(s: &RobinUiState, _cx: &mut Cx<RobinUiState>) -> El {
+    let p = Palette::dark();
+
+    let page_body = match s.active_tab {
+        RobinTab::Dashboard => dashboard_tab(p, s),
+        RobinTab::Devices => devices_tab(p, s),
+        RobinTab::Audio => audio_tab(p, s),
+        RobinTab::Settings => settings_tab(p, s),
+    };
+
+    let main_col = col()
+        .key("main-col")
         .w_full()
         .h_full()
-        .padding(pad)
-        .gap(18.0)
-        .child(header)
-        .child(hero_sheet)
-        .child(devices_section)
-        .child(continuity_section);
+        .px(16.0)
+        .py(18.0)
+        .gap(14.0)
+        .child(header_bar(p, s))
+        .child(page_body);
 
     el().key("robin-root")
         .w_full()
         .h_full()
-        .fill(p.canvas_bg)
-        .child(orb_top)
-        .child(orb_mid)
-        .child(orb_bottom)
-        .child(foreground)
+        .fill(p.oled_black)
+        .child(main_col)
+        .child(liquid_glass_dock(p, s.active_tab))
 }
 
 #[cfg(test)]
@@ -777,7 +965,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
-    fn liquid_glass_controls_emit_expected_actions() {
+    fn bottom_tabs_and_liquid_controls_work_with_springs() {
         let env = Env {
             system_dark: true,
             scale: 2.0,
@@ -785,19 +973,35 @@ mod tests {
         let mut rt = Runtime::new(RobinUiState::default(), robin_view, (420.0, 780.0), env);
         rt.frame(0.0);
 
-        let (x, y) = rt.find("codec-pcm").expect("PCM pill button should exist");
+        // 1. On Dashboard: switch codec to PCM 16
+        let (x, y) = rt.find("codec-pcm").expect("PCM pill should exist on Dashboard");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.codec.is_lossless());
 
-        let (x, y) = rt.find("buf-ultra").expect("Ultra buffer pill should exist");
+        // 2. Switch to Audio tab via floating Liquid Glass dock
+        let (x, y) = rt.find("tab-btn-audio").expect("Audio tab button should exist");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, RobinTab::Audio);
+
+        // 3. On Audio tab: select UltraLow 20ms buffer
+        let (x, y) = rt.find("buf-ultra").expect("Ultra buffer pill should exist on Audio tab");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.buffer_profile, BufferProfile::UltraLow);
 
-        let (x, y) = rt.find("mute-btn").expect("Mute button should exist");
+        // 4. Switch to Settings tab and toggle mute from header
+        let (x, y) = rt.find("tab-btn-settings").expect("Settings tab button should exist");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, RobinTab::Settings);
+
+        let (x, y) = rt.find("mute-btn").expect("Header mute button should exist");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
