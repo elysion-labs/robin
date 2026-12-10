@@ -14,6 +14,11 @@ robin-discovery.workspace = true
 robin-audio.workspace = true
 robin-transport.workspace = true
 robin-ui.workspace = true
+rune.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+oboe = "0.6"

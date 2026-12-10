@@ -6,6 +6,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -22,17 +27,35 @@ import androidx.core.app.NotificationCompat
  * - Holds WIFI_MODE_FULL_LOW_LATENCY lock to minimize Wi-Fi jitter
  * - Holds PARTIAL_WAKE_LOCK during active streaming
  * - Listens to Wi-Fi network changes to wake Rust auto-reconnect immediately
+ * - Manages Android AudioFocus (phone calls) and AudioDeviceCallback (headphone/BT switch)
  */
 class RobinStreamService : Service() {
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var connectivityManager: ConnectivityManager? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             RobinNativeBridge.onNetworkAvailable()
         }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            RobinNativeBridge.onAudioRouteChanged()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            RobinNativeBridge.onAudioRouteChanged()
+        }
+    }
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        val hasFocus = focusChange == AudioManager.AUDIOFOCUS_GAIN
+        RobinNativeBridge.onAudioFocusChanged(hasFocus)
     }
 
     override fun onCreate() {
@@ -41,6 +64,7 @@ class RobinStreamService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification("Robin is ready on LAN"))
         acquireLocks()
         registerNetworkCallback()
+        registerAudioCallbacks()
         RobinNativeBridge.initEngine(filesDir.absolutePath)
     }
 
@@ -50,6 +74,7 @@ class RobinStreamService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterAudioCallbacks()
         unregisterNetworkCallback()
         RobinNativeBridge.shutdownEngine()
         releaseLocks()
@@ -98,6 +123,32 @@ class RobinStreamService : Service() {
         }
     }
 
+    private fun registerAudioCallbacks() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = am
+        am.registerAudioDeviceCallback(audioDeviceCallback, null)
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(focusChangeListener)
+            .build()
+        focusRequest = req
+        am.requestAudioFocus(req)
+    }
+
+    private fun unregisterAudioCallbacks() {
+        audioManager?.let { am ->
+            runCatching { am.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            focusRequest?.let { req ->
+                runCatching { am.abandonAudioFocusRequest(req) }
+            }
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -130,5 +181,7 @@ object RobinNativeBridge {
 
     external fun initEngine(configDir: String)
     external fun onNetworkAvailable()
+    external fun onAudioRouteChanged()
+    external fun onAudioFocusChanged(hasFocus: Boolean)
     external fun shutdownEngine()
 }

@@ -1,25 +1,47 @@
 //! Robin Android receiver library (cdylib + rlib).
-//! Coordinates the auto-reconnect loop, LAN discovery, custom UDP audio receiver,
-//! and hooks called from Kotlin (`RobinStreamService`) for network/audio-route events.
+//! Coordinates the auto-reconnect supervisor, LAN discovery, custom UDP audio receiver,
+//! Oboe low-latency output sink, Rune Mobile Liquid Glass UI, and Kotlin JNI hooks.
 
+mod audio_out;
+mod jni_bridge;
+
+use audio_out::AudioOutputSink;
 use robin_discovery::{DiscoveryEvent, HostBrowser};
 use robin_protocol::{AudioStreamSpec, DEFAULT_DISCOVERY_UDP_PORT};
 use robin_state::{LastPeer, RobinConfig, StateStore};
 use robin_transport::{RobinClient, reconnect_backoff};
+use robin_ui::{RobinUiState, StreamStatus, UiPlatform, robin_view};
+use rune::AppSpec;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 struct AndroidRuntime {
     _rt: tokio::runtime::Runtime,
+    audio_out: Arc<AudioOutputSink>,
     network_poke_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 static RUNTIME: OnceLock<AndroidRuntime> = OnceLock::new();
+
+/// Build the Rune `AppSpec` for the Android Mobile Liquid Glass UI.
+pub fn mobile_app_spec() -> AppSpec<RobinUiState> {
+    AppSpec::new("Robin", (390.0, 844.0), mobile_initial_state, robin_view)
+}
+
+fn mobile_initial_state() -> RobinUiState {
+    RobinUiState {
+        platform: UiPlatform::Mobile,
+        local_device_name: "Robin Mobile".into(),
+        active_output_device: "Android Oboe Low-Latency".into(),
+        status: StreamStatus::Discovering,
+        ..Default::default()
+    }
+}
 
 /// Initialize the Robin Android background audio engine and auto-resume if enabled.
 pub fn init_engine(config_dir: PathBuf) {
@@ -28,15 +50,18 @@ pub fn init_engine(config_dir: PathBuf) {
             .enable_all()
             .build()
             .expect("failed to build Android Tokio runtime");
+        let audio_out = Arc::new(AudioOutputSink::new());
         let (network_poke_tx, network_poke_rx) = watch::channel(0u64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let sink_ref = audio_out.clone();
         rt.spawn(async move {
-            run_reconnect_supervisor(config_dir, network_poke_rx, shutdown_rx).await;
+            run_reconnect_supervisor(config_dir, sink_ref, network_poke_rx, shutdown_rx).await;
         });
 
         AndroidRuntime {
             _rt: rt,
+            audio_out,
             network_poke_tx,
             shutdown_tx,
         }
@@ -51,6 +76,21 @@ pub fn on_network_available() {
     }
 }
 
+/// Called by Kotlin `AudioDeviceCallback` when headphones/Bluetooth devices change.
+pub fn on_audio_route_changed() {
+    if let Some(rt) = RUNTIME.get() {
+        info!("Android audio route changed; rebuilding Oboe stream");
+        rt.audio_out.restart_stream();
+    }
+}
+
+/// Called by Kotlin `AudioManager.OnAudioFocusChangeListener` (e.g. incoming phone call).
+pub fn on_audio_focus_changed(has_focus: bool) {
+    if let Some(rt) = RUNTIME.get() {
+        rt.audio_out.set_muted(!has_focus);
+    }
+}
+
 /// Called by Kotlin `RobinStreamService.onDestroy()` to stop streaming cleanly.
 pub fn shutdown_engine() {
     if let Some(rt) = RUNTIME.get() {
@@ -60,6 +100,7 @@ pub fn shutdown_engine() {
 
 async fn run_reconnect_supervisor(
     config_dir: PathBuf,
+    audio_out: Arc<AudioOutputSink>,
     mut network_poke_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -82,7 +123,6 @@ async fn run_reconnect_supervisor(
             break;
         }
 
-        // Determine target address: fast-path last_peer if auto_resume is enabled, else wait for discovery.
         let target: Option<(Uuid, String, SocketAddr)> = if cfg.auto_resume_on_restart {
             if let Some(ref peer) = cfg.last_peer {
                 if attempt == 0 {
@@ -111,9 +151,11 @@ async fn run_reconnect_supervisor(
         };
 
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(64);
-        // TODO(android): feed `pcm_rx` directly into Oboe LowLatency output stream.
-        let drain_task = tokio::spawn(async move {
-            while let Some(_samples) = pcm_rx.recv().await {}
+        let sink = audio_out.clone();
+        let playback_task = tokio::spawn(async move {
+            while let Some(samples) = pcm_rx.recv().await {
+                sink.push_samples(&samples);
+            }
         });
 
         let spec = AudioStreamSpec {
@@ -144,7 +186,6 @@ async fn run_reconnect_supervisor(
                 });
                 let _ = store.save(&cfg);
 
-                // Monitor link liveness until disconnect or shutdown.
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
                 loop {
                     tokio::select! {
@@ -172,7 +213,7 @@ async fn run_reconnect_supervisor(
             }
         }
 
-        drain_task.abort();
+        playback_task.abort();
         if !cfg.auto_reconnect {
             break;
         }
